@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+from statistics import mean, stdev
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -22,13 +23,33 @@ def save_json(path, value):
     temporary.replace(path)
 
 
+def classifier_seeds(config):
+    """Read the model seed grid, including historical single-seed jobs."""
+    seeds = config.get("seeds", [config.get("seed", 33)])
+    if (not isinstance(seeds, (list, tuple)) or not seeds
+            or any(type(seed) is not int or not 0 <= seed < 2**32 for seed in seeds)
+            or len(set(seeds)) != len(seeds)):
+        raise ValueError("classifier seeds must be a nonempty list of distinct integers in [0, 2**32)")
+    return list(seeds)
+
+
+def classifier_due(step, every, *, final=False):
+    if every < -1:
+        raise ValueError("classifier_every must be -1 (final checkpoint), 0 (disabled), or positive")
+    if every == -1:
+        return final
+    return every > 0 and step % every == 0
+
+
 def submit(model, step, output, args, wandb_run, every, sbatch_args, datasets, python=sys.executable,
-           models=("transformer", "bag_of_tokens"), token_cache="/data/groups/bci/token_cache", *, config, gpu="same"):
+           models=("transformer", "bag_of_tokens"), token_cache="/data/groups/bci/token_cache", *, config, gpu="same",
+           final=False):
     """Freeze weights; serialize evaluations locally, or use Slurm when gpu='slurm'."""
     if len(set(models)) != len(models) or set(models) - {"transformer", "bag_of_tokens"}:
         raise ValueError("classifier_models must contain transformer and/or bag_of_tokens, without duplicates")
-    if not models or not every or step % every:
+    if not classifier_due(step, every, final=final) or not models:
         return
+    classifier_seeds(config)
     if gpu == "same":
         index = next(model.parameters()).device.index or 0
         visible = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -86,6 +107,33 @@ def submit(model, step, output, args, wandb_run, every, sbatch_args, datasets, p
 
 
 def fit(ids, codebook, labels, splits, job, device):
+    """Fit each model seed independently; retain individual scores and mean/sample SD."""
+    seeds = classifier_seeds(job)
+    data_seed = job.get("data_seed", job.get("seed", 33))
+    per_seed = {str(seed): fit_seed(ids, codebook, labels, splits,
+                                  {**job, "seed": seed, "data_seed": data_seed}, device)
+                for seed in seeds}
+    results = {}
+    for name in job["models"]:
+        scores = {seed: models[name] for seed, models in per_seed.items()}
+        # Preserve the single-seed result shape used by historical evaluation jobs.
+        if len(seeds) == 1:
+            results[name] = dict(next(iter(scores.values())))
+        else:
+            results[name] = {}
+            for split in ("train", "val", "test"):
+                rows = [score[split] for score in scores.values()]
+                metrics = [key for key, value in rows[0].items()
+                           if isinstance(value, (int, float)) and key != "n_examples"]
+                results[name][split] = {key: mean(row[key] for row in rows) for key in metrics}
+                results[name][split]["n_examples"] = rows[0]["n_examples"]
+                results[name].setdefault("std", {})[split] = {
+                    key: stdev(row[key] for row in rows) for key in metrics}
+        results[name].update(seeds=seeds, per_seed=scores)
+    return results
+
+
+def fit_seed(ids, codebook, labels, splits, job, device):
     """Choose weights by validation accuracy, then measure all splits at those weights."""
     from functools import partial
     import torch
@@ -108,7 +156,7 @@ def fit(ids, codebook, labels, splits, job, device):
         model.to(device)
         optimizer = torch.optim.Adam(model.parameters(), lr=job["learning_rate"])
         loaders = {s: DataLoader(TensorDataset(ids[i], labels[i]), batch_size=job["batch_size"],
-                   shuffle=s == "train", generator=torch.Generator().manual_seed(job["seed"]))
+                   shuffle=s == "train", generator=torch.Generator().manual_seed(job.get("data_seed", job["seed"])))
                    for s, i in splits.items()}
         best = -1
         for epoch in range(1, job["epochs"] + 1):
@@ -119,7 +167,7 @@ def fit(ids, codebook, labels, splits, job, device):
                 best = validation["balanced_accuracy"]
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 results[name] = {"epoch": epoch, "val": validation}
-            print(f"{name} epoch {epoch}: val_balanced_accuracy={validation['balanced_accuracy']:.4f}", flush=True)
+            print(f"{name} seed {job['seed']} epoch {epoch}: val_balanced_accuracy={validation['balanced_accuracy']:.4f}", flush=True)
         model.load_state_dict(best_state)
         results[name].update({s: test(model, loaders[s]) for s in ("train", "test")})
     return results
@@ -128,7 +176,8 @@ def fit(ids, codebook, labels, splits, job, device):
 def baseline_scores(dataset, job, output, device):
     """Fit each fixed tokenizer/classifier once per dataset and evaluation configuration."""
     scores = {}
-    protocol = [job[k] for k in ("seed", "epochs", "batch_size", "learning_rate")]
+    protocol = [classifier_seeds(job), job.get("data_seed", job.get("seed", 33))]
+    protocol += [job[k] for k in ("epochs", "batch_size", "learning_rate")]
     protocol += [sha256(p) for p in sorted(Path(__file__).parent.rglob("*.py"))]
     for source in ("tfm", "labram"):
         manifests = list((Path(job["token_cache"]) / dataset / source).glob("*/metadata.json"))
@@ -276,8 +325,15 @@ def publish(run, output, *, force=False):
                         axis.plot(steps, [row[split][metric] for row in scores],
                                   label=f"{source}/{split}", color=color, marker="o", markersize=3,
                                   linestyle={"train": "-", "val": "--", "test": ":"}[split])
+                        if any("std" in row for row in scores):
+                            axis.errorbar(steps, [row[split][metric] for row in scores],
+                                          yerr=[row.get("std", {}).get(split, {}).get(metric, 0.0)
+                                                for row in scores],
+                                          fmt="none", ecolor=color, alpha=0.5, capsize=3)
                 axis.set(title=f"{dataset}: {model} {metric.replace('_', ' ')}",
                          xlabel="Tokenizer step", ylabel=metric.replace("_", " "))
+                if any("std" in row for scores in series.values() for row in scores):
+                    axis.set_title(axis.get_title() + " (mean ± sample SD)")
                 axis.grid(alpha=0.2)
                 axis.legend(fontsize="small")
                 # One slash keeps every chart in the classifier section, even

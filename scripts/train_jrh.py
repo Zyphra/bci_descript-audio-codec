@@ -2,7 +2,8 @@
 
 Uses the CW training path with architecture selection and shared RVQ settings.
 Classifiers run in separate processes at step 0 and every classifier_every updates
-(default 5000; 0 disables). tokenizer_gpu selects a GPU index/UUID (empty preserves CUDA_VISIBLE_DEVICES).
+(default 5000; 0 disables; -1 evaluates only the final checkpoint).
+tokenizer_gpu selects a GPU index/UUID (empty preserves CUDA_VISIBLE_DEVICES).
 classifier_gpu defaults to 'same', accepts another index/UUID, or 'slurm' with classifier_sbatch resources.
 classifier_python selects an environment with this repo and its [eval] extra installed. Snapshots and
 metrics live in save_path/evals; classifiers log to the training W&B run.
@@ -13,6 +14,7 @@ classifier_models selects transformer/bag_of_tokens (an empty list disables eval
 classifier_config sets training settings and transformer/bag_of_tokens constructor options;
 resolved settings are saved in launch configs, evaluation jobs, and W&B.
 classifier_token_cache holds the fixed TFM/LaBraM caches, organized by dataset name.
+The W&B run name is derived from the final directory component of save_path.
 Run from the repository root in the EEG environment, selecting an available GPU::
     CUDA_VISIBLE_DEVICES=3 python scripts/train_jrh.py --args.load conf/k8moss_alice_low_commit.yml
     CUDA_VISIBLE_DEVICES=3 python scripts/train_jrh.py --args.load conf/k8moss_start_shorter.yml
@@ -52,7 +54,7 @@ from dac.utils.provenance import create_launch_record, link_wandb_launch
 from dac.utils.wandb_resume import prepare_wandb_run
 from dac.utils.codebook_charts import wandb_summary_charts
 from dac.utils.model_selection import SHARED_SETTINGS, build_generator, load_generator
-from evals.classify import initialize_panels as initialize_classifier_panels, publish as publish_classifiers, submit as submit_classifiers
+from evals.classify import classifier_seeds, initialize_panels as initialize_classifier_panels, publish as publish_classifiers, submit as submit_classifiers
 from dac.utils.gradient_diagnostics import (
     GENERATOR_CLIP_NORM,
     GradientDiagnostics as GradientMonitor,
@@ -1041,11 +1043,11 @@ def train(
     valid_freq: int = 1000,
     tokenizer_gpu: str = "",
     classifier_gpu: str = "same",
-    classifier_every: int = 5000,  # 0 disables classifiers
+    classifier_every: int = 5000,  # 0 disables; -1 evaluates only the final checkpoint
     classifier_python: str = sys.executable,
     classifier_models: list = ["transformer", "bag_of_tokens"],
     classifier_config: dict = {
-        "seed": 33, "epochs": 30, "batch_size": 32, "learning_rate": 1e-3,
+        "seeds": [33, 34, 35], "data_seed": 33, "epochs": 30, "batch_size": 32, "learning_rate": 1e-3,
         "transformer": {"model_dim": 64, "heads": 2, "depth": 4, "temporal_pos": "sinusoidal",
                         "channel_pos": "learned", "aggregation_mode": "mean_pool_final", "normalize": True},
         "bag_of_tokens": {"C": 1.0},
@@ -1089,14 +1091,17 @@ def train(
             f"Keys are case-sensitive. Allowed: {sorted(allowed_loss_keys)}"
         )
 
-    if classifier_every < 0:
-        raise ValueError("classifier_every must be nonnegative")
+    if classifier_every < -1:
+        raise ValueError("classifier_every must be -1 (final checkpoint), 0 (disabled), or positive")
+    if classifier_every == -1 and (num_iters is None or num_iters < 1):
+        raise ValueError("classifier_every=-1 requires a positive, finite num_iters")
     defaults = inspect.signature(train).parameters["classifier_config"].default
     unknown = classifier_config.keys() - defaults.keys()
     if unknown:
         raise ValueError(f"Unknown classifier settings: {sorted(unknown)}")
     classifier_config = {k: {**v, **classifier_config.get(k, {})} if isinstance(v, dict)
                          else classifier_config.get(k, v) for k, v in defaults.items()}
+    classifier_seeds(classifier_config)
     args["classifier_config"] = classifier_config
     util.seed(seed)
     Path(save_path).mkdir(exist_ok=True, parents=True)
@@ -1213,13 +1218,6 @@ def train(
                     codebook_counts=train_codebook_counts,
                     gradient_diagnostics=gradient_diagnostics,
                 )
-                if is_primary:
-                    submit_classifiers(model, tracker.step + 1, classifier_output,
-                                       args, wandb_run, classifier_every, classifier_sbatch,
-                                       classifier_datasets, classifier_python,
-                                       models=classifier_models, token_cache=classifier_token_cache,
-                                       config=classifier_config, gpu=classifier_gpu)
-
                 last_iter = (
                     tracker.step == num_iters - 1 if num_iters is not None else False
                 )
@@ -1269,12 +1267,22 @@ def train(
                     checkpoint(state, save_iters, save_path)
                     tracker.done("val", f"Iteration {tracker.step}")
 
+                if is_primary:
+                    # Final-only evaluation snapshots the weights after the last checkpoint is saved.
+                    submit_classifiers(model, tracker.step + 1, classifier_output,
+                                       args, wandb_run, classifier_every, classifier_sbatch,
+                                       classifier_datasets, classifier_python,
+                                       models=classifier_models, token_cache=classifier_token_cache,
+                                       config=classifier_config, gpu=classifier_gpu, final=last_iter)
+
                 if last_iter:
                     break
 
 
 if __name__ == "__main__":
     args = argbind.parse_args()
+    # Name each run once: e.g. runs/test_k8moss -> test_k8moss in W&B.
+    args["WandB.name"] = Path(args["save_path"]).name
     if args["tokenizer_gpu"] != "" and os.environ.get("CUDA_VISIBLE_DEVICES") != str(args["tokenizer_gpu"]):
         os.environ["CUDA_VISIBLE_DEVICES"] = str(args["tokenizer_gpu"])
         os.execv(sys.executable, [sys.executable, *sys.argv])  # Apply the GPU mask before torch imports.

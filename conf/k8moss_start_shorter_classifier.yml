@@ -8,3 +8,6 @@ tokenizer_gpu: '6'
 classifier_gpu: same
 classifier_models: [transformer]
 classifier_every: 5000
+classifier_config:
+  seeds: [33, 34, 35]
+  data_seed: 33

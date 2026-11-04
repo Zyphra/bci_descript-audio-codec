@@ -178,8 +178,22 @@ Setting `generator_type: k8moss` selects `dac/model/k8moss.py`, Still uses the s
 `ResidualVectorQuantize` implementation. Transformer-specific settings use `K8MOSS.*`.
 
 ```bash
-python scripts/train_jrh.py --args.load conf/k8moss_start_shorter.yml
+bash scripts/launch_k8moss.sh \
+  --tokenizer_gpu 4 \
+  --args.load conf/k8moss_start_shorter_classifier.yml \
+  --save_path runs/test_k8moss
 ```
+
+`train_jrh.py` derives the W&B name from the last component of `save_path`, so
+this saves to `runs/test_k8moss` and logs as `test_k8moss`. 
+
+Classifier models w/ 3 seeds. These settings
+live under `classifier_config`; `metrics.json` retains per-seed scores and
+the plots show means with sample standard deviations.
+
+Set `--classifier_every -1` to evaluate once after the final checkpoint has been
+saved. There is no step-0 or intermediate evaluation
+in this mode. `0` disables evaluation; positive values keep the periodic schedule.
 
 Input lengths must be positive multiples of the output stride. Be careful with the projection stages. 
 I have thrown an error here to prevent non-integer sized transformer layers but bugs are possible. Expected 

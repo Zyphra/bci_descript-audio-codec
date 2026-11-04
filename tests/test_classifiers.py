@@ -1,6 +1,7 @@
 """CPU regression checks for isolated, step-indexed dataset evaluation."""
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 import subprocess
 import tempfile
@@ -116,6 +117,152 @@ class ClassifierTests(unittest.TestCase):
             classify.submit(self.model, 0, self.output, {}, None, 1, [], self.datasets, config=self.config, gpu="slurm")
         self.assertEqual(sha256(path / "weights.pth"), digest)
         self.assertEqual((path / "job_id.txt").read_text().strip(), "124")
+
+    def test_final_only_schedule_and_snapshot(self):
+        original = self.model.encoder.patch_projection.bias.detach().clone()
+        with patch.object(classify.subprocess, "run", return_value=SimpleNamespace(stdout="123\n")) as launch:
+            for step in range(6):
+                classify.submit(self.model, step, self.output, {}, None, -1, [], self.datasets,
+                                config=self.config, gpu="slurm", final=step == 5)
+                with torch.no_grad():
+                    self.model.encoder.patch_projection.bias.add_(1)
+            self.assertEqual(launch.call_count, 1)
+            self.assertEqual([p.name for p in self.output.iterdir()], ["step_00000005"])
+            path = self.output / "step_00000005"
+            blob = torch.load(path / "weights.pth", weights_only=False)
+            torch.testing.assert_close(blob["state_dict"]["encoder.patch_projection.bias"], original + 5)
+            classify.submit(self.model, 5, self.output, {}, None, -1, [], self.datasets,
+                            config=self.config, gpu="slurm", final=True)
+            self.assertEqual(launch.call_count, 1)  # Repeated final submission preserves the snapshot.
+            for every in (0, 2):
+                classify.submit(self.model, 5, self.root / str(every), {}, None, every, [], self.datasets,
+                                config=self.config, gpu="slurm", final=True)
+            self.assertEqual(launch.call_count, 1)  # Disabled and off-schedule periodic behavior is unchanged.
+            with self.assertRaisesRegex(ValueError, "classifier_every"):
+                classify.submit(self.model, 0, self.output, {}, None, -2, [], self.datasets,
+                                config=self.config, gpu="slurm")
+
+    def test_model_seeds_keep_data_order_fixed(self):
+        from statistics import mean, stdev
+        from evals.models import transformer_classifier
+
+        ids = torch.arange(12).reshape(12, 1, 1)
+        splits = {s: torch.arange(i * 4, i * 4 + 4) for i, s in enumerate(("train", "val", "test"))}
+        job = dict(seeds=[33, 34, 35], data_seed=33, epochs=1, batch_size=2, learning_rate=1e-3,
+                   models=["transformer"], transformer=dict(model_dim=8, heads=2, depth=1))
+        observed = []
+        real_train = transformer_classifier.train
+
+        def train_and_observe(model, loader, *args, **kwargs):
+            state = loader.generator.get_state()
+            order = torch.cat([batch[0].flatten() for batch in loader]).tolist()
+            loader.generator.set_state(state)
+            observed.append((order, model[1].input_projection.weight.detach().clone()))
+            return real_train(model, loader, *args, **kwargs)
+
+        codebook, labels = torch.randn(12, 2), torch.arange(12) % 2
+        with patch.object(transformer_classifier, "train", side_effect=train_and_observe):
+            results = classify.fit(ids, codebook, labels, splits, job, "cpu")["transformer"]
+        self.assertEqual(results["seeds"], [33, 34, 35])
+        self.assertEqual(set(results["per_seed"]), {"33", "34", "35"})
+        self.assertTrue(all(order == observed[0][0] for order, _ in observed))
+        self.assertTrue(all(not torch.equal(weights, observed[0][1]) for _, weights in observed[1:]))
+        for seed in job["seeds"]:
+            single = classify.fit(ids, codebook, labels, splits, {**job, "seeds": [seed]}, "cpu")
+            self.assertEqual(single["transformer"]["per_seed"][str(seed)], results["per_seed"][str(seed)])
+        for split in ("train", "val", "test"):
+            for metric in ("cross_entropy", "balanced_accuracy"):
+                values = [row[split][metric] for row in results["per_seed"].values()]
+                self.assertEqual(results[split][metric], mean(values))
+                self.assertEqual(results["std"][split][metric], stdev(values))
+        for invalid in ([], [33, 33], [33, "34"], [True], [-1]):
+            with self.subTest(seeds=invalid), self.assertRaisesRegex(ValueError, "classifier seeds"):
+                classify.fit(ids, codebook, labels, splits, {**job, "seeds": invalid}, "cpu")
+
+    def test_trainer_submits_final_weights_after_checkpoint(self):
+        from scripts import train_jrh as trainer
+
+        tracker = MagicMock()
+        tracker.step = 0
+        tracker.log.side_effect = lambda *args, **kwargs: lambda function: function
+        tracker.track.side_effect = lambda *args, **kwargs: lambda function: function
+        state = SimpleNamespace(generator=self.model, tracker=tracker, train_data=MagicMock(), val_data=MagicMock())
+        accel = SimpleNamespace(local_rank=0, device="cpu", unwrap=lambda model: model,
+                                prepare_dataloader=lambda *args, **kwargs: [None])
+        events = []
+        checkpoint_path = self.root / "final-checkpoint.pth"
+
+        def train_step(*args, **kwargs):
+            with torch.no_grad():
+                self.model.encoder.patch_projection.bias.add_(1)
+            events.append(("train", tracker.step + 1))
+            return {}
+
+        def checkpoint(*args):
+            self.model.save(checkpoint_path, package=False)
+            events.append(("checkpoint", tracker.step + 1))
+
+        def launch(*args, **kwargs):
+            events.append(("classifier", tracker.step + 1))
+            return SimpleNamespace(stdout="123\n")
+
+        wandb_config = dict(enabled=False, log_freq=1, log_reconstruction=False,
+                            stft_window_length=256, codebook_chart_presets={})
+        with ExitStack() as stack:
+            replacements = {
+                "Tracker": MagicMock(return_value=tracker), "SummaryWriter": MagicMock(),
+                "load": MagicMock(return_value=state),
+                "GradientDiagnostics": MagicMock(return_value={"enabled": False}),
+                "WandB": MagicMock(return_value=wandb_config),
+                "save_run_configuration": MagicMock(return_value=self.root / "run/launches/launch"),
+                "train_step": train_step, "val_loop": MagicMock(),
+                "validate": MagicMock(return_value={"codebook_counts": torch.zeros(1, 8)}),
+                "save_samples": MagicMock(), "checkpoint": checkpoint,
+                "reconstruction_due": MagicMock(return_value=False),
+                "log_codebook_usage": MagicMock(), "reduce_codebook_counts": MagicMock(),
+                "log_training_metrics": MagicMock(),
+            }
+            for name, replacement in replacements.items():
+                stack.enter_context(patch.object(trainer, name, replacement))
+            stack.enter_context(patch.object(trainer.argbind, "dump_args"))
+            submitted = stack.enter_context(patch.object(classify.subprocess, "run", side_effect=launch))
+            config = {k: v for k, v in self.config.items() if k != "seed"}
+            config.update(seeds=[33, 34, 35], data_seed=33)
+            trainer.train.__wrapped__({}, accel, save_path=str(self.root / "run"), num_iters=3,
+                                      valid_freq=100, classifier_every=-1, classifier_gpu="slurm",
+                                      classifier_config=config, classifier_datasets=self.datasets,
+                                      classifier_models=["transformer"], num_workers=0)
+            self.assertEqual(submitted.call_count, 1)
+        self.assertEqual(events, [("train", 1), ("checkpoint", 1), ("train", 2), ("train", 3),
+                                  ("checkpoint", 3), ("classifier", 3)])
+        checkpoint_blob = torch.load(checkpoint_path, weights_only=False)
+        snapshot = torch.load(self.output / "step_00000003/weights.pth", weights_only=False)
+        for key, value in checkpoint_blob["state_dict"].items():
+            torch.testing.assert_close(snapshot["state_dict"][key], value, rtol=0, atol=0)
+
+    def test_three_seed_evaluation_and_final_point_plot(self):
+        config = {k: v for k, v in self.config.items() if k != "seed"}
+        config.update(seeds=[33, 34, 35], data_seed=33)
+        parent = SimpleNamespace(project="test", entity="test", id="three-seeds")
+        with patch.object(classify.subprocess, "run", return_value=SimpleNamespace(stdout="123\n")):
+            classify.submit(self.model, 7, self.output, {}, parent, -1, [], self.datasets,
+                            models=["transformer"], token_cache=self.token_cache,
+                            config=config, gpu="slurm", final=True)
+        path = self.output / "step_00000007"
+        with patch("wandb.init") as init, patch("wandb.Image", side_effect=lambda figure, **kwargs: figure) as plots:
+            result = classify.evaluate(path, device="cpu")
+            scores = [result["datasets"]["fixture"]["transformer"]]
+            scores += [result["baselines"]["fixture"][source]["transformer"] for source in ("tfm", "labram")]
+            for score in scores:
+                self.assertEqual(score["seeds"], [33, 34, 35])
+                self.assertEqual(set(score["per_seed"]), {"33", "34", "35"})
+            self.assertEqual(init.return_value.__enter__.return_value.log.call_args.args[0]["tokenizer_step"], 7)
+            self.assertEqual(plots.call_count, 2)
+            for call in plots.call_args_list:
+                axis = call.args[0].axes[0]
+                self.assertEqual(len(axis.containers), 5)  # Error bars remain visible with just the final point.
+                self.assertIn("mean ± sample SD", axis.get_title())
+        self.assertEqual(json.loads((path / "metrics.json").read_text()), result)
 
     def test_native_cache_parity_and_corruption(self):
         native = load_tokens(self.root, self.model, device="cpu")
@@ -249,6 +396,15 @@ class ClassifierTests(unittest.TestCase):
             job["learning_rate"] = 0.002
             classify.baseline_scores("fixture", job, self.output, "cpu")
             self.assertEqual(fit.call_count, 10)
+            job["seeds"] = [33, 34, 35]
+            job["data_seed"] = 33
+            classify.baseline_scores("fixture", job, self.output, "cpu")
+            self.assertEqual(fit.call_count, 14)
+            classify.baseline_scores("fixture", job, self.output, "cpu")
+            self.assertEqual(fit.call_count, 14)
+            job["data_seed"] = 34
+            classify.baseline_scores("fixture", job, self.output, "cpu")
+            self.assertEqual(fit.call_count, 18)
 
     def test_window_labels_trial_splits_and_multiclass(self):
         data = json.loads(self.metadata.read_text())
