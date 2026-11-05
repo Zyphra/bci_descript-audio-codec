@@ -186,7 +186,7 @@ scripts/eval_codex/
 *.sh
 # Canonical k8MOSS launcher and its evaluation environment adapter.
 !/scripts/launch_k8moss.sh
-!/scripts/classifier_python.sh
+!/evals/classifier_python.sh
 
 # Local k8MOSS experiment history and diagnostics; keep these files on disk.
 /conf/vq_long_006.yml

@@ -20,4 +20,4 @@ export WANDB_DATA_DIR="$PWD/runs/.cache/wandb-data"
 export PYTHONPATH="$PWD:/data/groups/bci/jonhuml/workspace/bci_audiotools"
 
 exec /data/groups/bci/chris/workspace/venv_dac/bin/python -u scripts/train_jrh.py \
-    --classifier_python "$K8MOSS_REPO_ROOT/scripts/classifier_python.sh" "$@"
+    --classifier_python "$K8MOSS_REPO_ROOT/evals/classifier_python.sh" "$@"
