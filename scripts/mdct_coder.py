@@ -97,6 +97,10 @@ def main():
     sha = fingerprint(x.astype(np.float32))
     B, T = x.shape
     assert T % a.N == 0, "window length must be a multiple of N"
+
+
+    import pdb; pdb.set_trace()
+    
     mdct = MDCT(a.N)
     X = mdct.forward(x)
     err = np.abs(mdct.inverse(X, T) - x).max()

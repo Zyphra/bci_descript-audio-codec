@@ -12,6 +12,9 @@ Coders:
   MDCT             --mdct N:RATE specs, e.g. 128:102. scripts/mdct_coder.py's global
                    water-filling quantizer tuned to RATE bits/s on this bank; the
                    "codes" are the quantized integers of each coded coefficient k.
+  Fourier / Haar   --transform KIND:N:RATE specs, e.g. fourier:128:102, haar:128:102.
+                   Nonoverlapping block transforms from scripts/fourier_coder.py and
+                   scripts/wavelet_coder.py with the shared transform_coder.tune quantizer.
 
 For each pair set P (ordered pairs (A,B) of channels within one window, frames aligned):
   H_B        marginal entropy of B's code (per codebook / coefficient), bits/frame
@@ -35,6 +38,7 @@ REPO = Path(__file__).resolve().parents[1]; sys.path.insert(0, str(REPO)); sys.p
 p = argparse.ArgumentParser()
 p.add_argument("runs", nargs="*", help="DAC RUN:LABEL specs")
 p.add_argument("--mdct", nargs="*", default=[], help="MDCT N:RATE specs, e.g. 128:102")
+p.add_argument("--transform", nargs="*", default=[], help="KIND:N:RATE specs, KIND in fourier|haar, e.g. fourier:128:102")
 p.add_argument("--inputs", required=True); p.add_argument("--output", required=True)
 p.add_argument("--device", default="cuda:0"); p.add_argument("--batch-size", type=int, default=64)
 p.add_argument("--trim", type=int, default=128); p.add_argument("--partners", type=int, default=4)
@@ -132,6 +136,23 @@ if a.mdct:
         label = f"mdct{N}_{int(target)}"
         print(f"{label}: theta={theta:.3e} {len(coded)}/{N} coefficients coded, rate {fps * bits:.1f} bits/s, alphabet {K}", flush=True)
         rows += measure(q, K, label, dict(coder="mdct", hop=N, K=K, bits_per_s=fps * bits))
+
+# ---------------------------------------------------------------- Fourier / Haar (nonoverlapping blocks)
+if a.transform:
+    from transform_coder import tune
+    from fourier_coder import Fourier
+    from wavelet_coder import Haar
+    for spec in a.transform:
+        kind, N, target = spec.split(":"); N, target = int(N), float(target)
+        T = x.shape[1]; assert T % N == 0, f"window length {T} not a multiple of N={N}"
+        tr = {"fourier": Fourier, "haar": Haar}[kind](N)
+        X = tr.forward(x.astype(np.float64).reshape(len(x), -1, N)); var = X.reshape(-1, N).var(0); fps = rate / N
+        theta, q, H, step, active = tune(X, var, target, fps)
+        q = q[:, :, active]; q = q - q.min(); K = int(q.max()) + 1
+        q = np.transpose(q, (0, 2, 1))[:, :, max(1, a.trim // N): -max(1, a.trim // N)].astype(np.int64)
+        label = f"{kind}{N}_{int(target)}"
+        print(f"{label}: theta={theta:.3e} {int(active.sum())}/{N} coefficients coded, rate {fps * H.sum():.1f} bits/s, alphabet {K}", flush=True)
+        rows += measure(q, K, label, dict(coder=kind, hop=N, K=K, bits_per_s=fps * H.sum()))
 
 keys = ["coder", "label", "pair_set", "hop", "K", "bits_per_s", "pairs", "streams", "H_sum", "Hc_sum", "MI_sum", "redundancy"]
 with open(a.output, "w", newline="") as fh:
