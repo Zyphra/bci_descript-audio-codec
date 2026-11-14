@@ -7,7 +7,7 @@
 #   Submit:   /data/groups/bci/chris/workspace/venv_dac/bin/python scripts/submit_cw_sweep.py
 #
 # Follow an experiment:
-#   tail -f runs/slurm_logs/crt_cw_026_<jobid>.log
+#   tail -f {CKPT_DIR}/slurm_logs/crt_cw_026_<jobid>.log
 #
 # Usage: sbatch scripts/train_cw_slurm.sh CONFIG.yml [CONFIG.yml ...]
 # Each config sets save_path and WandB.name.
@@ -22,9 +22,10 @@ import subprocess
 import yaml
 
 REPO_DIR = Path(__file__).resolve().parents[1]
+CKPT_DIR = Path("/data/groups/bci/checkpoints/DAC_CNN_tokenizer/runs")
 
 
-run_name_base = "hpf05_hop32"
+run_name_base = "lossReweight_hop32_BBB"
 run_cntr_start = 0
 #
 jobs_per_GPU = 3
@@ -40,7 +41,7 @@ codebook_shapes = [(1,8192)] # [(2,8192), (4,8192), (2,64), (3,16), (1,64)] #[(1
 #
 loss_combinations = [
   #                                             adv/           vq/ 
-  # mel   wave   |  stft   mag   log   phi   |  feat  gen   |  commit code
+  # mel   wave   |  stft   mag   log   phi   |  feat  gen   |  commit code  | description, short tag for run name, [waveform norm L1|L2]
   # 15.0  15.0      15.0   1.0   1.0   1.0      2.0   1.0      0.25   1.0 - nonzero defaults
   #
 #   (  0.0, 15.0,      1.0,  1.0,  0.0,  0.03,     0.0,  0.0,     0.25,  1.0 , "15wav+1stft-(1mag, 0.03phi)+vq" ),
@@ -70,7 +71,7 @@ loss_combinations = [
 #
 # (  0.0, 15.0,      2.0,  1.0,  0.03,  0.0,     0.0,  0.0,     1.0,  1.0 ,  "15wav+2stft-(1mag, 0.03log)+vq(1comm,1code)" ),
 # (  0.0, 15.0,      2.0,  1.0,  0.03,  0.0,     0.0,  0.0,     2.0,  1.0 ,  "15wav+2stft-(1mag, 0.03log)+vq(2comm,1code)" ),
-(  0.0, 15.0,      2.0,  1.0,  0.03,  0.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+2stft-(1mag, 0.03log)+vq(1comm,4code)" ),
+# (  0.0, 15.0,      2.0,  1.0,  0.03,  0.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+2stft-(1mag, 0.03log)+vq(1comm,4code)" ),
 #
 #   (  0.0, 15.0,      1.0,  1.0,  0.0,  0.0,     0.0,  0.0,     0.25,  1.0 , "15wav+1stft-(mag)+vq" ),
 #   (  0.0, 15.0,      2.0,  1.0,  0.0,  0.0,     0.0,  0.0,     0.25,  1.0 , "15wav+2stft-(mag)+vq" ),
@@ -89,6 +90,18 @@ loss_combinations = [
 #   (  0.0, 15.0,     15.0,  1.0,  0.0,  0.0,     2.0,  1.0,     0.25,  1.0 , "wav+stft-(mag)+adv(No MPD)+vq" ),
 #   (  0.0,  0.0,     15.0,  1.0,  0.0,  1.0,     0.0,  0.0,     0.25,  1.0 , "stft-(mag,phi)+vq" ),
 #   (  0.0,  0.0,     15.0,  1.0,  0.0,  1.0,     2.0,  1.0,     0.25,  1.0 , "stft-(mag,phi)+adv(No MPD)+vq" ),
+#
+# Loss reweighting ablations
+# (  0.0, 15.0,      2.0,  1.0,  0.0,  0.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+2stft-(1mag)+vq(1comm,4code)", "log0" ),
+# (  0.0, 15.0,      0.0,  0.0,  0.0,  0.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+vq(1comm,4code)", "wavL1only" ),
+# (  0.0, 15.0,      2.0,  1.0,  0.03, 1.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+2stft-(1mag,0.03log,1phi)+vq(1comm,4code)", "phase1" ),
+#
+# (  0.0, 15.0,      2.0,  1.0,  0.3,  0.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+2stft-(1mag,0.3log)+vq(1comm,4code)", "log0.3" ),
+# (  0.0, 15.0,      2.0,  1.0,  1.0,  0.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+2stft-(1mag,1log)+vq(1comm,4code)", "log1" ),
+# (  0.0, 15.0,      2.0,  1.0,  0.03, 10.0,    0.0,  0.0,     1.0,  4.0 ,  "15wav+2stft-(1mag,0.03log,10phi)+vq(1comm,4code)", "phase10" ),
+#
+(  0.0, 15.0,      0.0,  0.0,  0.0,  0.0,     0.0,  0.0,     1.0,  4.0 ,  "15wav+vq(1comm,4code)", "wavL2only", "L2" ),
+#
 ]
 #
 MSSTFT_window_lengths =[ 
@@ -106,7 +119,7 @@ hop_lengths = [
 
 
 #
-dataset_names = ["rand10k_HPF0.5"] ## ["alice", "rand1k", "rand10k", "rand10k_HPF0.5"]
+dataset_names = ["rand10k"] ## ["alice", "rand1k", "rand10k", "rand10k_HPF0.5"]
 dataset_paths = { # Note: must be a dict with keys matching dataset_names.
   "alice": "/data/groups/bci/datasets/alice/Alice/cache/prep2",
   "rand1k": "/data/groups/bci/datasets/processed/v8_sets/1k", 
@@ -114,7 +127,7 @@ dataset_paths = { # Note: must be a dict with keys matching dataset_names.
   "rand10k_HPF0.5": "/data/groups/bci/datasets/processed/v8_0.5Hz_sets/10k",
 }
 
-seed_list = [0,1,2] # [0]
+seed_list = [0] # [0]
 
 
 def build_experiments(base_config):
@@ -156,6 +169,8 @@ def build_experiments(base_config):
                             config.setdefault("lambdas", {})["adv/gen_loss"] = loss_tuple[7]
                             config.setdefault("lambdas", {})["vq/commitment_loss"] = loss_tuple[8]
                             config.setdefault("lambdas", {})["vq/codebook_loss"] = loss_tuple[9]
+                            # loss_tuple[12], optional: waveform norm "L1" (default) or "L2".
+                            config["waveform_loss_type"] = loss_tuple[12] if len(loss_tuple) > 12 else "L1"
                             #
                             # STFT window lengths
                             config["MultiScaleSTFTLoss.window_lengths"] = STFT_wins[0]
@@ -165,10 +180,11 @@ def build_experiments(base_config):
                             config["val/build_dataset.folders"] = {dataset_name: [dataset_paths[dataset_name]+'/val']}
                             #
                             # Name
-                            name = f"{run_name_base}_s{seed}"
+                            # loss_tuple[11] is a short tag for the arm, e.g. "log0", "phase10".
+                            name = f"{run_name_base}_{loss_tuple[11]}_s{seed}"
                             #name = f"{run_name_base}_{next_run_cntr:03d}"
                             config["WandB.name"] = name
-                            config["save_path"] = f"runs/{name}"
+                            config["save_path"] = f"{CKPT_DIR}/{name}"
                             next_run_cntr += 1
                             #
                             config["seed"] = seed
@@ -197,9 +213,9 @@ def main():
 
     # Save a separate config for every run; nested lambdas cannot be overridden
     # using --lambdas.waveform/loss in this version of ArgBind.
-    sweep_dir = REPO_DIR / "runs/sweeps" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    sweep_dir = CKPT_DIR / "sweeps" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     sweep_dir.mkdir(parents=True)
-    (REPO_DIR / "runs/slurm_logs").mkdir(parents=True, exist_ok=True)
+    (CKPT_DIR / "slurm_logs").mkdir(parents=True, exist_ok=True)
     config_groups = []
     for group in groups:
         paths = []

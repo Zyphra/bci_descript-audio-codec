@@ -11,13 +11,14 @@ import json
 import shutil
 import signal
 import threading
+import collections 
 from contextlib import ExitStack, contextmanager
 import sys
 import warnings
 from dataclasses import dataclass
 from itertools import count
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import argbind
 import torch
@@ -31,7 +32,11 @@ from audiotools.data.datasets_eeg import ConcatDataset
 from audiotools.ml.decorators import timer
 from audiotools.ml.decorators import Tracker
 from audiotools.ml.decorators import when
+from audiotools.ml.decorators import default_list  
 from torch.utils.tensorboard import SummaryWriter
+
+# torch>=2.6 requires this to load from checkpoint      
+torch.serialization.add_safe_globals([collections.defaultdict, default_list])
 
 import dac
 from dac.utils.provenance import create_launch_record, link_wandb_launch
@@ -359,7 +364,7 @@ class State:
     stft_loss: losses.MultiScaleSTFTLoss
     mel_loss: losses.MelSpectrogramLoss
     gan_loss: Optional[losses.GANLoss]
-    waveform_loss: losses.L1Loss
+    waveform_loss: Union[losses.L1Loss, losses.L2Loss]
 
     train_data: AudioDataset
     val_data: AudioDataset
@@ -435,7 +440,7 @@ def load(
     with argbind.scope(args, "val"):
         val_data = build_dataset(sample_rate)
 
-    waveform_loss = losses.L1Loss()
+    waveform_loss = losses.L2Loss() if args.get("waveform_loss_type", "L1") == "L2" else losses.L1Loss()
     stft_loss = losses.MultiScaleSTFTLoss()
     mel_loss = losses.MelSpectrogramLoss()
     gan_loss = losses.GANLoss(discriminator) if use_gan else None

@@ -89,6 +89,9 @@ MelSpectrogramLoss.pow: 1.0
 MelSpectrogramLoss.clamp_eps: 1.0e-5
 MelSpectrogramLoss.mag_weight: 0.0
 
+# 
+waveform_loss_type: L1 # Waveform loss type: L1 or L2. Sweep tuples override this (loss_tuple[12]).
+
 # Data
 batch_size: 128 #24
 train/AudioDataset.duration: 5.0     # EEG: was 0.38; 0.38 s = 97 samples crashes the MRD STFT padding
@@ -133,7 +136,7 @@ val/build_dataset.folders:
 # Experiment tracking using tensorboard and/or wandb
 # =============================================================================
 
-save_path: runs/crt_cw_25
+save_path: /data/groups/bci/checkpoints/DAC_CNN_tokenizer/runs/crt_cw_25
 resume: true
 
 WandB.enabled: true

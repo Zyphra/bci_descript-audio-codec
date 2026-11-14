@@ -48,6 +48,51 @@ class L1Loss(nn.L1Loss):
         return super().forward(x, y)
 
 
+class L2Loss(nn.MSELoss):
+    """Mean squared error between AudioSignals. Same interface as
+    :class:`L1Loss`: compares ``audio_data`` by default, but any attribute
+    of an AudioSignal can be used.
+
+    MSE is the distortion that reverse water-filling minimises and that
+    SNR reports, so this is the objective the MDCT, Fourier and wavelet
+    baselines in the lab notebook optimise. Note the scale: for an error
+    with standard deviation s, L1 is about 0.8 s while L2 is s^2, so with
+    unit-variance input and errors around 0.3 the L2 value is roughly
+    one third of the L1 value and a weight should be set accordingly.
+
+    Parameters
+    ----------
+    attribute : str, optional
+        Attribute of signal to compare, defaults to ``audio_data``.
+    weight : float, optional
+        Weight of this loss, defaults to 1.0.
+    """
+
+    def __init__(self, attribute: str = "audio_data", weight: float = 1.0, **kwargs):
+        self.attribute = attribute
+        self.weight = weight
+        super().__init__(**kwargs)
+
+    def forward(self, x: AudioSignal, y: AudioSignal):
+        """
+        Parameters
+        ----------
+        x : AudioSignal
+            Estimate AudioSignal
+        y : AudioSignal
+            Reference AudioSignal
+
+        Returns
+        -------
+        torch.Tensor
+            Mean squared error between AudioSignal attributes.
+        """
+        if isinstance(x, AudioSignal):
+            x = getattr(x, self.attribute)
+            y = getattr(y, self.attribute)
+        return super().forward(x, y)
+
+
 class SISDRLoss(nn.Module):
     """
     Computes the Scale-Invariant Source-to-Distortion Ratio between a batch
