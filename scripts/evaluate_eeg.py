@@ -4,6 +4,10 @@ Spectral diagnostics are single-resolution, physically scaled estimates, not
 the trainer's multi-scale STFT loss. All checkpoints see frozen model inputs.
 """
 
+# Runs live in CKPT_DIR (below). A relative `runs/NAME/...` (or
+# just `NAME/...`) that does not exist locally is looked up in CKPT_DIR,
+# so the commands below work unchanged from the repo root.
+#
 # python scripts/evaluate_eeg.py \
 #   runs/vq_wt_012/latest runs/vq_wt_015/latest \
 #   --labels commit_1 commit_2 \
@@ -55,6 +59,7 @@ from scipy import signal
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+CKPT_DIR = Path("/data/groups/bci/checkpoints/DAC_CNN_tokenizer/runs")  # keep in sync with submit_cw_sweep.py
 
 DEFAULT_BANDS = "delta:1:4,theta:4:8,alpha:8:13,beta:13:30,low_gamma:30:45,mid_gamma:45:80,hi_gamma:80:128"
 
@@ -96,12 +101,23 @@ def fingerprint(array):
     return hashlib.sha256(np.ascontiguousarray(array).view(np.uint8)).hexdigest()
 
 
+def run_path(path):
+    """Map a relative 'runs/NAME/...' or 'NAME/...' that is missing locally to
+    CKPT_DIR. Existing and absolute paths are returned untouched."""
+    path = Path(path).expanduser()
+    if path.is_absolute() or path.exists():
+        return path
+    parts = path.parts[1:] if path.parts[:1] == ("runs",) else path.parts
+    moved = CKPT_DIR.joinpath(*parts)
+    return moved if moved.exists() else path
+
+
 def resolve_checkpoint(path):
     """Accept a run, tag directory, dac directory, explicit model file, or a
     precomputed-reconstruction .npz (key 'reconstruction', [N,T] in input
     units, same windows as --inputs) produced by a non-DAC coder such as
     scripts/mdct_coder.py."""
-    path = Path(path).expanduser().resolve()
+    path = run_path(path).resolve()
     if path.is_file():
         return path
     for relative in ("dac/weights.pth", "weights.pth", "latest/dac/weights.pth",
@@ -551,11 +567,11 @@ def reconstruct(model, audio, sample_rate, bottleneck_mode="quantized"):
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("checkpoints", nargs="*", help="Run directories, checkpoint tags, dac folders, or model .pth files")
-    p.add_argument("--checkpoint-list", type=Path, help="YAML list of paths or {path: ..., label: ...} entries; paths relative to YAML")
+    p.add_argument("checkpoints", nargs="*", help=f"Run directories, checkpoint tags, dac folders, or model .pth files; runs/NAME falls back to {CKPT_DIR}/NAME")
+    p.add_argument("--checkpoint-list", type=Path, help="YAML list of paths or {path: ..., label: ...} entries; paths relative to YAML, else runs/NAME as above")
     p.add_argument("--labels", nargs="+", help="Unique labels in checkpoint order; first checkpoint is paired baseline")
     p.add_argument("--output", type=Path, required=True, help="New/empty output directory")
-    p.add_argument("--config", type=Path, help="Resolved training config for shared validation data; default: first checkpoint's config")
+    p.add_argument("--config", type=run_path, help="Resolved training config for shared validation data; default: first checkpoint's config")
     p.add_argument("--split", choices=("train", "val"), default=None, help="Dataset/transform scope when loading config (default: val); disallowed with --inputs")
     p.add_argument("--inputs", type=Path, help="Reuse frozen NPZ with audio [N,T], sample_rate, optional provenance_json; no re-normalization")
     p.add_argument("--prepare-paired-inputs", action="store_true", help="Prepare unnotched/notched NPZs from the same raw windows, then exit; requires --config, no checkpoints")
@@ -610,7 +626,8 @@ def main(argv=None):
             raise ValueError("Checkpoint YAML must be a list")
         for entry in entries_from_file:
             entry = {"path": entry} if isinstance(entry, str) else dict(entry)
-            entry["path"] = str(args.checkpoint_list.resolve().parent / entry["path"])
+            beside_list = args.checkpoint_list.resolve().parent / entry["path"]
+            entry["path"] = str(beside_list if beside_list.exists() else run_path(entry["path"]))
             entries.append(entry)
     if not entries:
         raise ValueError("Provide at least one checkpoint")

@@ -4,17 +4,30 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
 #SBATCH --time=02:00:00
-#SBATCH --output=/data/groups/bci/chris/workspace/bci_descript-audio-codec/runs/slurm_logs/eeg_eval_%j.log
+#SBATCH --output=/data/groups/bci/checkpoints/DAC_CNN_tokenizer/runs/slurm_logs/eeg_eval_%j.log
 #SBATCH --chdir=/data/groups/bci/chris/workspace/bci_descript-audio-codec
 
 # Usage: sbatch scripts/evaluate_eeg_slurm.sh CHECKPOINT [CHECKPOINT ...] OPTIONS
 # Accepts all evaluate_eeg.py arguments, including --checkpoint-list and --inputs.
+#
 # Example (first checkpoint is the paired baseline):
+#
+# CKPT=/data/groups/bci/checkpoints/DAC_CNN_tokenizer/runs
+# sbatch scripts/evaluate_eeg_slurm.sh \
+#   $CKPT/vq_long_000/latest $CKPT/vq_long_003/latest $CKPT/vq_long_006/latest \
+#   --labels c1_b1_s0 c2_b1_s0 c1_b4_s0 \
+#   --windows 2500 --output analysis/best_test_zest_CCC
+#
+# OR (using relative paths from the repo root works the same):
+#
 # sbatch scripts/evaluate_eeg_slurm.sh \
 #   runs/vq_long_000/latest runs/vq_long_003/latest runs/vq_long_006/latest \
 #   --labels c1_b1_s0 c2_b1_s0 c1_b4_s0 \
-#   --windows 2500 --output analysis/vq_long_spectral_seed0
-# Use a new/empty output directory. Relative paths resolve from REPO_DIR.
+#   --windows 2500 --output analysis/best_test_zest_BBB
+#
+# Use a new/empty output directory. 
+
+
 set -euo pipefail
 
 REPO_DIR=/data/groups/bci/chris/workspace/bci_descript-audio-codec
